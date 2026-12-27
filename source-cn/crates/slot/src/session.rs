@@ -1,0 +1,703 @@
+use std::path::PathBuf;
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use slot_input::{Action, Btn, Chord, Contexts, Entry, Gestures, Millis, Mod, RawEvent};
+use slot_retro::Rumble;
+use slot_store::Platform;
+use slot_ui::FfState;
+
+pub const RUMBLE_MIN_MS: Millis = 100;
+pub const RUMBLE_MAX_MS: Millis = 150;
+
+use crate::app::{App, Phase};
+use crate::audio::{opened_sink, AudioSink, Ring, Sfx};
+use crate::core::{open_core, Opened};
+use crate::emu::{CoreState, EmuHandle, Speed};
+use crate::frames::FrameRef;
+use crate::input::Pad;
+use crate::persist;
+use crate::prefetch::Prefetch;
+
+pub struct Session {
+    root: PathBuf,
+    app: App,
+    emu: Option<EmuHandle>,
+    opening: Option<Opening>,
+    pub(crate) intro: Option<crate::intro::Intro>,
+    sink: Box<dyn AudioSink>,
+    gestures: Gestures,
+    entries: Vec<Entry>,
+    captured: Vec<Btn>,
+    pad: Pad,
+    sent: u16,
+    rewinding: bool,
+    fast: bool,
+    motor: u16,
+    pulse: Option<(Millis, u16)>,
+    prefetch: Prefetch,
+    reloading: bool,
+    driven: bool,
+}
+
+impl Session {
+    pub fn boot(root: PathBuf) -> Self {
+        Self::boot_with(root, opened_sink())
+    }
+
+    pub fn boot_with(root: PathBuf, sink: Box<dyn AudioSink>) -> Self {
+        let mut session = Session {
+            app: App::boot(&root),
+            root,
+            emu: None,
+            opening: None,
+            intro: None,
+            sink,
+            gestures: Gestures::new(),
+            entries: Vec::new(),
+            captured: Vec::new(),
+            pad: Pad::default(),
+            sent: 0,
+            rewinding: false,
+            fast: false,
+            motor: 0,
+            pulse: None,
+            prefetch: Prefetch::default(),
+            reloading: false,
+            driven: false,
+        };
+        // A game left running comes straight back. Its core loads on its own thread, so start it
+        // now and let the card read overlap the rest of the boot. Waiting for the first update
+        // left a cold boot (after a power off) idle on the slot for the whole load.
+        if session.inserting() {
+            session.sync_core();
+        }
+        session
+    }
+
+    pub fn play_sfx(&mut self, sfx: Sfx) {
+        let ring = self.sink.ring();
+        let rate = ring.sample_rate();
+        if rate == 0 {
+            return;
+        }
+        let mut samples = sfx.render(rate);
+        crate::audio::volume::apply(&mut samples, self.app.output_volume());
+        ring.mix(&samples);
+    }
+
+    pub fn audio_queued(&self) -> usize {
+        self.sink.ring().queued_frames()
+    }
+
+    pub fn audio_ring(&self) -> std::sync::Arc<Ring> {
+        self.sink.ring()
+    }
+
+    pub fn rumble(&mut self, strength: u16) {
+        if strength == self.motor {
+            return;
+        }
+        self.motor = strength;
+        self.app.set_rumble(strength);
+    }
+
+    pub fn prefetching(&self) -> Option<&std::path::Path> {
+        self.prefetch.reading()
+    }
+
+    pub fn core_rumble(&self) -> Option<&Rumble> {
+        self.emu.as_ref().map(EmuHandle::rumble)
+    }
+
+    pub fn app(&self) -> &App {
+        &self.app
+    }
+
+    pub fn app_mut(&mut self) -> &mut App {
+        &mut self.app
+    }
+
+    pub fn emu(&self) -> Option<&EmuHandle> {
+        self.emu.as_ref()
+    }
+
+    pub fn set_driven(&mut self, driven: bool) {
+        self.driven = driven;
+        if let Some(emu) = &self.emu {
+            emu.set_driven(driven);
+        }
+    }
+
+    pub fn step_emulator(&self, present: Duration, timeout: Duration) -> bool {
+        if self.intro.is_some() && self.inserting() {return false;}
+        self.emu.as_ref().is_some_and(|emu| {
+            emu.tick(present);
+            emu.wait_frame(timeout)
+        })
+    }
+
+    pub fn frame(&self) -> Option<FrameRef> {
+        self.emu.as_ref().and_then(|e| e.latest_frame())
+    }
+
+    pub fn core_settling(&self) -> bool {
+        self.opening.is_some()
+            || self
+                .emu
+                .as_ref()
+                .is_some_and(|e| e.state() == CoreState::Loading)
+    }
+
+    pub fn has_core(&self) -> bool {
+        self.emu.is_some() || self.opening.is_some()
+    }
+
+    pub fn frame_ready(&self) -> bool {
+        self.emu.as_ref().is_some_and(EmuHandle::frame_ready)
+    }
+
+    pub fn frames_published(&self) -> u64 {
+        self.emu.as_ref().map_or(0, EmuHandle::published_count)
+    }
+
+    pub fn observed_speed(&self) -> Option<Speed> {
+        self.emu.as_ref().map(EmuHandle::observed_speed)
+    }
+
+    pub fn frames_taken(&self) -> u64 {
+        self.emu.as_ref().map_or(0, EmuHandle::frames_taken)
+    }
+
+    pub fn game_visible(&self) -> bool {
+        self.app.game_visible()
+    }
+
+    pub fn feed(&mut self, events: impl IntoIterator<Item = RawEvent>, now: Millis) {
+        let mut actions = Vec::new();
+        let latched = self.gestures.ff_latched();
+        self.gestures.set_context(self.app.input_context());
+        let mut entries = self.app.binding_table().entries();
+        if self.app.repair_offered() {
+            let chord = Chord {
+                modifier: Some(Mod::Select),
+                button: Btn::Start,
+            };
+            entries.insert(
+                0,
+                Entry {
+                    chord,
+                    action: Action::RepairCard,
+                    contexts: Contexts::ALL,
+                },
+            );
+        }
+        if self.entries != entries {
+            self.gestures.set_entries(entries.clone());
+            self.entries = entries;
+        }
+        for ev in events {
+            if self.app.capturing() {
+                match ev {
+                    RawEvent::Down(b) => self.captured.push(b),
+                    RawEvent::Up(b) => self.captured.retain(|x| *x != b),
+                }
+                self.gestures.observe(ev);
+                self.app.capture_input(ev);
+                continue;
+            }
+            if let RawEvent::Up(b) = ev {
+                if let Some(at) = self.captured.iter().position(|x| *x == b) {
+                    self.captured.remove(at);
+                    self.gestures.observe(ev);
+                    continue;
+                }
+            }
+            actions.extend(self.gestures.feed(ev, now));
+        }
+        actions.extend(self.gestures.tick(now));
+        if !latched && self.app.in_game_menu().is_some() {
+            actions.extend(self.gestures.drop_ff_latch());
+        }
+        for action in actions {
+            self.act(action);
+        }
+        self.sync_pad();
+    }
+
+    fn sync_pad(&mut self) {
+        for btn in self.app.taken_buttons() {
+            self.pad.apply(Action::GbaUp(btn));
+        }
+        if let Some(emu) = &self.emu {
+            let mask = self.pad.mask(&self.app.controls());
+            if trace() && mask.0 != self.sent {
+                eprintln!("slot: pad {:#06x}", mask.0);
+            }
+            self.sent = mask.0;
+            emu.set_input(mask);
+        }
+    }
+
+    fn bridge_link(&mut self, f: impl FnOnce(&mut App)) {
+        let had_link = self.app.link_active();
+        f(&mut self.app);
+        if had_link && !self.app.link_active() {
+            if let Some(emu) = &self.emu {
+                emu.end_link();
+            }
+        }
+    }
+
+    fn act(&mut self, action: Action) {
+        if trace() {
+            eprintln!("slot: {action:?} in {:?}", self.app.phase());
+        }
+        let menu_open = self.app.in_game_menu().is_some();
+        match action {
+            Action::RewindStart if !menu_open => self.rewinding = true,
+            Action::RewindStop => self.rewinding = false,
+            Action::FfStart if !menu_open => self.fast = true,
+            Action::FfStop => self.fast = false,
+            _ => {}
+        }
+        let menu = self.overlaid();
+        self.bridge_link(|app| app.apply(action));
+        if matches!(
+            action,
+            Action::VolumeUp | Action::VolumeDown | Action::MuteToggle
+        ) {
+            if let Some(emu) = &self.emu {
+                emu.set_volume(self.app.output_volume());
+            }
+        }
+        if menu || self.overlaid() {
+            self.pad.clear();
+        } else if self.app.takes_from_the_game(action) {
+            if let Action::GbaDown(btn) | Action::GbaUp(btn) = action {
+                self.pad.apply(Action::GbaUp(btn));
+            }
+        } else {
+            self.pad.apply(action);
+        }
+        self.sync_rumble();
+    }
+
+    pub fn update(&mut self, dt: f32) {
+        self.bridge_link(|app| app.update(dt));
+        if self.intro.is_some() {
+            if self.inserting() && !self.app.shutting_down() {
+                if self.app.screen_power() >= 1.0 {
+                    let gain = self.app.output_volume();
+                    self.intro.as_mut().unwrap().advance(dt, &self.sink.ring(), gain);
+                }
+            } else if !self.playing() || self.app.shutting_down() || self.frame_ready() || self.overlaid() {
+                self.sink.ring().stop_intro();
+                self.intro = None;
+            }
+        }
+        self.sink.hold_open(self.app.headphones());
+        if let Some(codes)=self.app.cheat_pending.take() { if let Some(emu)=&self.emu { emu.set_cheats(codes); } }
+        if let Some(emu) = &self.emu {
+            emu.set_volume(self.app.output_volume());
+        }
+        if let Some((client_id, transport)) = self.app.take_link_transport() {
+            match &self.emu {
+                Some(emu) => match self.app.link_player() {
+                    Some(player) => emu.begin_cable(player, transport),
+                    None => emu.begin_link(client_id, transport),
+                },
+                None => eprintln!("slot: link: a transport arrived with no core to run it"),
+            }
+        }
+        let mut recoloured = false;
+        if let Some(p) = self.app.take_gb_colors() {
+            if let Some(emu) = &self.emu {
+                emu.set_option("mgba_gb_colors", p.core_name());
+                recoloured = true;
+            }
+        }
+        if let Some(on) = self.app.take_colour_correction() {
+            if let Some((key, value)) =
+                crate::core::colour_option(self.app.core(), self.app.playing_platform(), on)
+            {
+                if let Some(emu) = &self.emu {
+                    emu.set_option(key, value);
+                    recoloured = true;
+                }
+            }
+        }
+        if recoloured && self.held() && !self.app.link_active() {
+            if let Some(emu) = &self.emu {
+                emu.refresh();
+            }
+        }
+        if let Some((stem, serial)) = self.app.take_link_reload() {
+            self.reload_for_link(&stem, serial);
+        }
+        if self.app.link_active() {
+            if self.emu.as_ref().is_some_and(EmuHandle::bios_mismatch) {
+                self.bridge_link(|app| app.bios_mismatch());
+            } else if self.emu.as_ref().is_some_and(EmuHandle::peer_ended) {
+                self.bridge_link(|app| app.peer_ended());
+            } else if self.emu.as_ref().is_some_and(EmuHandle::link_lost) {
+                self.app.peer_lost();
+            } else {
+                self.app.peer_responding();
+            }
+        }
+        if let Some(sfx) = self.app.take_sfx() {
+            self.play_sfx(sfx);
+        }
+        self.sync_core();
+        self.sync_reload();
+        if !self.has_core() {
+            for action in self.gestures.drop_ff_latch() {
+                self.act(action);
+            }
+        }
+        let ready = self.emu.as_ref().is_some_and(EmuHandle::has_published);
+        if ready && !self.app.game_ready() {
+            launch("first frame shown");
+        }
+        self.app.set_game_ready(ready);
+        self.sync_speed();
+        self.sync_rewind_hud();
+        self.sync_ff_hud();
+        self.sync_rumble();
+        self.sync_pad();
+        let now = self.app.now();
+        self.prefetch.browse(self.app.browsed_rom(), now);
+    }
+
+    fn sync_rumble(&mut self) {
+        let asked = match &self.emu {
+            Some(emu) if self.playing() && self.app.rumble_enabled() => emu.rumble().strength(),
+            _ => {
+                self.pulse = None;
+                return self.rumble(0);
+            }
+        };
+        let now = self.app.now();
+        let want = match (asked, self.pulse) {
+            (0, Some((at, strength))) if now.saturating_sub(at) < RUMBLE_MIN_MS => strength,
+            (0, _) => {
+                self.pulse = None;
+                0
+            }
+            (asked, Some((at, _))) => {
+                self.pulse = Some((at, asked));
+                if now.saturating_sub(at) < RUMBLE_MAX_MS {
+                    asked
+                } else {
+                    0
+                }
+            }
+            (asked, None) => {
+                self.pulse = Some((now, asked));
+                asked
+            }
+        };
+        self.rumble(want);
+    }
+
+    fn sync_ff_hud(&mut self) {
+        let ff = match (self.actually_fast_forwarding(), self.gestures.ff_latched()) {
+            (false, _) => FfState::Off,
+            (true, false) => FfState::Held,
+            (true, true) => FfState::Latched,
+        };
+        self.app.set_ff(ff);
+    }
+
+    fn sync_rewind_hud(&mut self) {
+        let fill = self
+            .actually_rewinding()
+            .then(|| self.emu.as_ref().map(EmuHandle::rewind_fill))
+            .flatten();
+        match fill {
+            Some(fill) => self.app.show_rewind(fill),
+            None => self.app.hide_rewind(),
+        }
+    }
+
+    fn actually_rewinding(&self) -> bool {
+        self.rewinding && self.playing() && self.app.may_rewind()
+    }
+
+    fn actually_fast_forwarding(&self) -> bool {
+        self.fast && self.playing() && self.app.may_fast_forward()
+    }
+
+    fn inserting(&self) -> bool {
+        matches!(self.app.phase(), Phase::Inserting { .. })
+    }
+
+    fn showing_polaroids(&self) -> bool {
+        matches!(self.app.phase(), Phase::Polaroids { .. })
+    }
+
+    fn overlaid(&self) -> bool {
+        self.showing_polaroids() || self.held()
+    }
+
+    fn playing(&self) -> bool {
+        matches!(self.app.phase(), Phase::Playing { .. }) && !self.held()
+    }
+
+    fn held(&self) -> bool {
+        self.app.utility.is_some() || self.app.game_menu_open()
+            || self.app.in_game_menu().is_some()
+            || self.app.repair_prompt()
+            || self.app.shutting_down()
+    }
+
+    fn dozing(&self) -> bool {
+        matches!(self.app.phase(), Phase::Doze { .. })
+    }
+
+    fn ejecting(&self) -> bool {
+        matches!(self.app.phase(), Phase::Ejecting { .. })
+    }
+
+    fn sync_speed(&self) {
+        if let Some(emu) = &self.emu {
+            let speed = self.app.ff_speed();
+            emu.set_fast_quarters(if speed == slot_store::FF_ONE_AND_HALF { 6 } else { u32::from(speed) * 4 });
+            emu.set_ff_sound(self.app.ff_sound());
+            emu.set_speed(
+                if self.inserting()
+                    || self.ejecting()
+                    || self.showing_polaroids()
+                    || self.dozing()
+                    || (self.held() && !self.app.link_active())
+                {
+                    Speed::Paused
+                } else if self.actually_fast_forwarding() {
+                    Speed::Fast
+                } else {
+                    Speed::Normal
+                },
+            );
+            emu.set_rewinding(self.actually_rewinding());
+            emu.set_turbo(self.app.turbo());
+            emu.set_rewind_recording(self.app.records_rewind());
+        }
+    }
+
+    fn no_core() -> bool {
+        std::env::var_os("SLOT_NO_CORE").is_some_and(|v| v != "0")
+    }
+
+    fn sync_core(&mut self) {
+        if Self::no_core() {
+            return;
+        }
+        let stem = match self.app.phase() {
+            Phase::Shelf => {
+                self.opening = None;
+                self.emu = None;
+                return;
+            }
+            Phase::Inserting { cart, .. } => cart.clone(),
+            _ => return,
+        };
+        if self.emu.is_none() && self.opening.is_none() {
+            let (_, serial) = self.app.link_mode(&stem);
+            self.spawn_core(&stem, serial);
+        }
+        if !self.finish_opening() {
+            return;
+        }
+        match self.emu.as_ref().map(EmuHandle::state) {
+            Some(CoreState::Loading) => {}
+            Some(CoreState::Ready) => {
+                let restored = self.emu.as_ref().unwrap().started_from_state();
+                if !self.app.shutting_down() && self.app.prepare_intro(restored) {
+                    if !matches!(self.app.phase(), Phase::Inserting { t, .. } if *t >= crate::app::INSERT_S) {
+                        return;
+                    }
+                    let platform = self.app.playing_platform();
+                    let movie = self.intro.get_or_insert_with(|| crate::intro::Intro::new(platform));
+                    if !movie.complete(&self.sink.ring()) {
+                        return;
+                    }
+                }
+                if let (true, Some(emu)) = (self.app.palette_live(), &self.emu) {
+                    emu.set_option("mgba_gb_colors", self.app.gb_colors().core_name());
+                }
+                self.app.on_core_ready();
+            }
+            Some(CoreState::Failed) | None => {
+                self.emu = None;
+                self.app.on_core_failed();
+            }
+        }
+    }
+
+    fn spawn_core(&mut self, stem: &str, serial: &'static str) {
+        let Some((rom, platform)) = self
+            .app
+            .seated_cart()
+            .filter(|c| c.stem == stem)
+            .map(|c| (c.rom.clone(), c.platform))
+        else {
+            return;
+        };
+        if let Err(error) = crate::app::linksave_menu::repair_import(&self.root, platform, stem) {
+            self.app.card_read("LinkSave 存档导入", Err(error));
+            self.app.on_core_failed();
+            return;
+        }
+        if platform == Platform::Gba {
+            if let Err(error) = crate::phone_transfer::recover(&self.root, stem, &rom) {
+                self.app.card_read("手机存档导入", Err(error));
+                self.app.on_core_failed();
+                return;
+            }
+        }
+        let core = self.app.join_core_override(&rom).unwrap_or_else(||slot_store::core_for_platform(&self.root, stem, platform));
+        launch(&format!("opening {stem} on {}", core.as_str()));
+        self.app.set_core(core);
+        self.app.set_platform(platform);
+        self.app
+            .set_video_mode(crate::video_mode::video_mode_for(&self.root, stem));
+        self.app.set_link_loaded(serial);
+        let root = self.root.clone();
+        let stem = stem.to_owned();
+        let clean = self.app.starting_clean();
+        let player = self.app.link_player();
+        let chosen = self.app.gb_colors();
+        let colour = self.app.colour_correction_for(platform);
+        let join = std::thread::Builder::new()
+            .name("slot-open".into())
+            .spawn(move || {
+                let resume = match clean {
+                    true => Ok(None),
+                    false => persist::read_resume(&root, platform, core, &stem),
+                };
+                launch("resume state read");
+                let palette = crate::core::palette_for(chosen, platform, &rom, player);
+                let opened = open_core(&root, core, platform, serial, colour, palette, player);
+                launch("core opened");
+                let sav = persist::read_sav(&root, platform, &stem);
+                launch("save read");
+                Loaded {
+                    opened,
+                    rom,
+                    platform,
+                    player,
+                    palette_live: palette.is_some(),
+                    sav,
+                    resume,
+                }
+            })
+            .ok();
+        self.opening = join.map(|join| Opening { join: Some(join) });
+    }
+
+    fn finish_opening(&mut self) -> bool {
+        let Some(opening) = &mut self.opening else {
+            return true;
+        };
+        if !opening.join.as_ref().is_some_and(JoinHandle::is_finished) {
+            return false;
+        }
+        let loaded = opening.join.take().and_then(|j| j.join().ok());
+        self.opening = None;
+        let Some(loaded) = loaded else {
+            return true;
+        };
+        self.app.set_palette_live(loaded.palette_live);
+        self.app.set_named_core(loaded.opened.named);
+        let ring = self.sink.ring();
+        let sav = self.app.card_read("save", loaded.sav);
+        let resume = self.app.card_read("resume", loaded.resume);
+        let (sav_unread, resume_unread) = (sav.is_none(), resume.is_none());
+        let (core, rom, sav, resume) = (
+            loaded.opened.core,
+            loaded.rom,
+            sav.flatten(),
+            resume.flatten(),
+        );
+        let emu = match loaded.player.filter(|_| loaded.platform == Platform::Gba) {
+            Some(p) => EmuHandle::spawn_linked(core, rom, ring, sav, resume, p),
+            None => EmuHandle::spawn(core, rom, ring, sav, resume),
+        };
+        if sav_unread {
+            emu.refuse_save_ram();
+        }
+        if resume_unread {
+            emu.refuse_resume();
+        }
+        self.app.set_resume_unread(resume_unread);
+        emu.set_volume(self.app.output_volume());
+        emu.set_driven(self.driven);
+        self.app.set_snapshot(Box::new(emu.snapshot()));
+        self.emu = Some(emu);
+        true
+    }
+
+    fn reload_for_link(&mut self, stem: &str, serial: &'static str) {
+        eprintln!("slot: link: loading {stem} again with gpsp_serial={serial}");
+        if self.emu.is_some() {
+            self.app.flush_resume();
+        }
+        self.opening = None;
+        self.emu = None;
+        self.spawn_core(stem, serial);
+        self.reloading = true;
+    }
+
+    fn sync_reload(&mut self) {
+        if !self.reloading || !self.finish_opening() {
+            return;
+        }
+        match self.emu.as_ref().map(EmuHandle::state) {
+            Some(CoreState::Loading) => {}
+            Some(CoreState::Ready) => {
+                self.reloading = false;
+                self.app.link_reload_done();
+            }
+            Some(CoreState::Failed) | None => {
+                self.reloading = false;
+                self.emu = None;
+                self.app.link_reload_failed();
+                if let Some((stem, serial)) = self.app.take_link_reload() {
+                    self.reload_for_link(&stem, serial);
+                }
+            }
+        }
+    }
+}
+
+struct Loaded {
+    opened: Opened,
+    rom: PathBuf,
+    platform: Platform,
+    player: Option<u8>,
+    palette_live: bool,
+    sav: std::io::Result<Option<Vec<u8>>>,
+    resume: std::io::Result<Option<Vec<u8>>>,
+}
+
+struct Opening {
+    join: Option<JoinHandle<Loaded>>,
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+pub(crate) fn trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SLOT_TRACE").is_some())
+}
+
+fn launch(step: &str) {
+    eprintln!("slot: launch: {step} at {:.1} ms", crate::boot_time::ms());
+}

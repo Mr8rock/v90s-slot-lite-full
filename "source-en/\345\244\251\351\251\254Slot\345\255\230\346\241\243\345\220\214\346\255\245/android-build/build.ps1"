@@ -1,0 +1,130 @@
+[CmdletBinding()]
+param(
+    [string]$Source = (Join-Path $PSScriptRoot '../android'),
+    [string]$OutApk = (Join-Path $PSScriptRoot 'SlotSaveBridge.apk'),
+    [string]$Jdk = $env:JAVA_HOME,
+    [string]$AndroidJar,
+    [string]$BuildTools,
+    [string]$SigningDir = (Join-Path $env:LOCALAPPDATA 'SlotSaveBridge/signing')
+)
+$ErrorActionPreference = 'Stop'
+
+if (-not $Jdk) {
+    $javac = Get-Command javac -ErrorAction SilentlyContinue
+    if ($javac) { $Jdk = Split-Path (Split-Path $javac.Source) }
+    else { throw 'Set JAVA_HOME to JDK 17 or pass -Jdk.' }
+}
+$sdk = $env:ANDROID_HOME
+if (-not $sdk) { $sdk = $env:ANDROID_SDK_ROOT }
+if (-not $sdk) { $sdk = Join-Path $env:LOCALAPPDATA 'Android/Sdk' }
+if (-not $AndroidJar) {
+    $AndroidJar = Join-Path $sdk 'platforms/android-35/android.jar'
+}
+if (-not $BuildTools) {
+    $BuildTools = Join-Path $sdk 'build-tools/35.0.0'
+}
+$Source = (Resolve-Path -LiteralPath $Source).Path
+$manifest = Join-Path $Source 'AndroidManifest.xml'
+[xml]$xml = Get-Content -Raw -Encoding UTF8 -LiteralPath $manifest
+$ns = 'http://schemas.android.com/apk/res/android'
+$uses = $xml.DocumentElement.SelectSingleNode('uses-sdk')
+if ($uses) {
+    $min = [int]$uses.GetAttribute('minSdkVersion', $ns)
+    $target = [int]$uses.GetAttribute('targetSdkVersion', $ns)
+} else { $min = 23; $target = 28 }
+if ($min -lt 23 -or $target -lt 28 -or $target -lt $min) {
+    throw "Invalid SDK settings: min=$min, target=$target"
+}
+
+$javacExe = Join-Path $Jdk 'bin/javac.exe'
+$javaExe = Join-Path $Jdk 'bin/java.exe'
+$jarExe = Join-Path $Jdk 'bin/jar.exe'
+$keytoolExe = Join-Path $Jdk 'bin/keytool.exe'
+$aapt = Join-Path $BuildTools 'aapt2.exe'
+$align = Join-Path $BuildTools 'zipalign.exe'
+$signer = Join-Path $BuildTools 'lib/apksigner.jar'
+$d8 = Join-Path $BuildTools 'lib/d8.jar'
+$lambdaStubs = Join-Path $BuildTools 'core-lambda-stubs.jar'
+foreach ($file in @($javacExe, $javaExe, $jarExe, $keytoolExe, $aapt, $align, $signer, $d8, $AndroidJar, $lambdaStubs)) {
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing tool: $file" }
+}
+function Call-Tool([string]$Path, [string[]]$Argv) {
+    & $Path @Argv
+    if ($LASTEXITCODE -ne 0) { throw "Tool failed ($LASTEXITCODE): $Path" }
+}
+
+$OutApk = [IO.Path]::GetFullPath($OutApk)
+$dest = Split-Path $OutApk
+$null = [IO.Directory]::CreateDirectory($dest)
+$stage = Join-Path $dest ('.build-' + [Guid]::NewGuid().ToString('N'))
+$null = [IO.Directory]::CreateDirectory($stage)
+$null = New-Item -ItemType Directory -Path "$stage/src", "$stage/classes", "$stage/dex"
+$secret = $null
+$oldPass = [Environment]::GetEnvironmentVariable('SLOT_SAVE_BRIDGE_SIGNPASS', 'Process')
+try {
+    $linkArgs = @('link', '--manifest', $manifest, '-I', $AndroidJar,
+        '--min-sdk-version', "$min", '--target-sdk-version', "$target",
+        '--java', "$stage/src", '-o', "$stage/base.apk")
+    if (Test-Path -LiteralPath "$Source/res" -PathType Container) {
+        Call-Tool $aapt @('compile','--dir',"$Source/res",'-o',"$stage/resources.zip")
+        $linkArgs += "$stage/resources.zip"
+    }
+    if (Test-Path -LiteralPath "$Source/assets" -PathType Container) {
+        $linkArgs += @('-A', "$Source/assets")
+    }
+    Call-Tool $aapt $linkArgs
+    $files = @(Get-ChildItem -LiteralPath "$Source/src","$stage/src" -Filter '*.java' -File -Recurse)
+    if (-not $files) { throw 'No Java sources found.' }
+    Call-Tool $javacExe (@('-encoding','UTF-8','-source','8','-target','8','-bootclasspath',"$AndroidJar;$lambdaStubs",'-d',"$stage/classes") + $files.FullName)
+    Call-Tool $jarExe @('cf',"$stage/classes.jar",'-C',"$stage/classes",'.')
+    Call-Tool $javaExe @('-cp',$d8,'com.android.tools.r8.D8','--release','--min-api',"$min",'--lib',$AndroidJar,'--output',"$stage/dex","$stage/classes.jar")
+    # Keep aapt2's original compression and resource alignment metadata intact.
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [IO.Compression.ZipFile]::Open("$stage/base.apk", 'Update')
+    try {
+        foreach ($dex in Get-ChildItem -LiteralPath "$stage/dex" -Filter '*.dex') {
+            $null = [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $dex.FullName, $dex.Name, 'Optimal')
+        }
+    } finally { $zip.Dispose() }
+    Call-Tool $align @('-f','4',"$stage/base.apk","$stage/aligned.apk")
+
+    $null = [IO.Directory]::CreateDirectory($SigningDir)
+    $key = Join-Path $SigningDir 'release.p12'
+    $password = Join-Path $SigningDir 'password.dpapi'
+    $present = Test-Path -LiteralPath $key -PathType Leaf
+    if ($present -ne (Test-Path -LiteralPath $password -PathType Leaf)) {
+        throw "Incomplete signing identity in $SigningDir. Restore the matching key and password."
+    }
+    if ($present) {
+        $secret = ConvertTo-SecureString (Get-Content -Raw -LiteralPath $password)
+    } else {
+        $random = [byte[]]::new(32)
+        $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+        try { $rng.GetBytes($random) } finally { $rng.Dispose() }
+        $secret = ConvertTo-SecureString ([Convert]::ToBase64String($random)) -AsPlainText -Force
+        [Array]::Clear($random,0,$random.Length)
+    }
+    $ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secret)
+    try { $env:SLOT_SAVE_BRIDGE_SIGNPASS = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr) }
+    finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr) }
+    if (-not $present) {
+        Call-Tool $keytoolExe @('-genkeypair','-alias','slot-save-bridge','-keyalg','RSA','-keysize','3072',
+            '-sigalg','SHA256withRSA','-validity','10000','-dname','CN=Slot Save Bridge',
+            '-storetype','PKCS12','-keystore',$key,'-storepass:env','SLOT_SAVE_BRIDGE_SIGNPASS')
+        [IO.File]::WriteAllText($password, (ConvertFrom-SecureString $secret))
+    }
+    Call-Tool $javaExe @('-jar',$signer,'sign','--ks',$key,'--ks-key-alias','slot-save-bridge',
+        '--ks-pass','env:SLOT_SAVE_BRIDGE_SIGNPASS','--v1-signing-enabled','true',
+        '--v2-signing-enabled','true','--v4-signing-enabled','false','--out',"$stage/signed.apk","$stage/aligned.apk")
+    Call-Tool $javaExe @('-jar',$signer,'verify','--verbose','--print-certs',"$stage/signed.apk")
+    Call-Tool $align @('-c','4',"$stage/signed.apk")
+    [IO.File]::Copy("$stage/signed.apk",$OutApk,$true)
+    Write-Output "APK: $OutApk"
+} finally {
+    [Environment]::SetEnvironmentVariable('SLOT_SAVE_BRIDGE_SIGNPASS',$oldPass,'Process')
+    if ($secret) { $secret.Dispose() }
+    $resolved = [IO.Path]::GetFullPath($stage)
+    if ((Split-Path $resolved) -eq $dest -and (Split-Path -Leaf $resolved) -match '^\.build-[a-f0-9]{32}$') {
+        Remove-Item -LiteralPath $resolved -Recurse -Force
+    }
+}

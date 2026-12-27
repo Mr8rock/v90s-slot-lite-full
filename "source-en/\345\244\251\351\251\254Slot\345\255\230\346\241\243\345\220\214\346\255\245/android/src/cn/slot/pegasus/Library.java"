@@ -1,0 +1,170 @@
+package cn.slot.pegasus;
+
+import android.content.Context;
+import android.os.Environment;
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.util.*;
+import java.util.zip.ZipFile;
+
+final class Library {
+    static final int LIMIT=1024*1024;
+    final Map<String,List<Game>> games=new HashMap<>();
+    final ArrayList<Entry> saves=new ArrayList<>();
+    final LinkedHashSet<File> dirs=new LinkedHashSet<>();
+    final Map<String,Set<String>> owners=new HashMap<>();
+    final Set<File> visited=new HashSet<>();
+    final Map<File,Properties> overrides = new HashMap<>();
+    final File primary,active;
+    final Properties config;
+    static final class Game {
+        final String key,title,platform; final File target,rom;
+        Game(String platform,String title,File rom,File target){
+            this.platform=platform;this.title=title;this.key=platform+"/"+title;this.target=target;this.rom=rom;
+        }
+    }
+    static final class Entry {
+        final Game game;final File file;
+        Entry(Game g,File f){game=g;file=f;}
+    }
+    static Properties cfg(File f){
+        Properties p=new Properties(); if(!f.isFile())return p;
+        try(BufferedReader in=new BufferedReader(new InputStreamReader(new FileInputStream(f),StandardCharsets.UTF_8))){
+            String l;while((l=in.readLine())!=null){
+                int i=l.indexOf('=');if(i<0)continue;
+                p.setProperty(l.substring(0,i).trim(),l.substring(i+1).trim().replace(String.valueOf((char)34),""));
+            }
+        }catch(IOException ignored){}return p;
+    }
+    static Set<File> volumes(Context ctx){
+        LinkedHashSet<File> volumes=new LinkedHashSet<>();volumes.add(Environment.getExternalStorageDirectory());
+        for(File dir:ctx.getExternalFilesDirs(null))if(dir!=null){
+            String path=dir.getAbsolutePath();int at=path.indexOf("/Android/");if(at>0)volumes.add(new File(path.substring(0,at)));
+        }
+        return volumes;
+    }
+    Library(Context ctx)throws IOException{this(Environment.getExternalStorageDirectory(),volumes(ctx));}
+    Library(File primary,Set<File> volumes)throws IOException{
+        this.primary=primary;
+        String ra="Android/data/com.retroarch.aarch64/files/retroarch.cfg";
+        Properties settings=cfg(new File(primary,ra));
+        if(settings.isEmpty())settings=cfg(new File(primary,"PG_Android/"+ra));
+        config=settings;
+        active=directory(settings.getProperty("savefile_directory"),new File(primary,"RetroArch/saves"));
+        LinkedHashSet<File> roots=new LinkedHashSet<>();
+        for(File v:volumes){
+            dirs.add(new File(v,"RetroArch/saves")); roots.add(new File(v,"Roms"));roots.add(new File(v,"Games"));
+            File paths=new File(v,"pegasus-frontend/game_dirs.txt");
+            if(paths.isFile())for(String l:Files.readAllLines(paths.toPath(),StandardCharsets.UTF_8)){
+                File f=new File(l.trim());if(f.isAbsolute()&&f.getParentFile()!=null)roots.add(f);
+            }
+        }
+        dirs.add(active);for(File r:roots)scanRoms(r,null,0);
+        for(List<Game> group:games.values())for(Game g:group)dirs.add(g.target.getParentFile());
+        Set<String> seen=new HashSet<>();
+        for(File dir:dirs)scanSaves(dir,0,seen);
+    }
+    static File directory(String value,File fallback){
+        return value!=null && value.startsWith("/")?new File(value):fallback;
+    }
+    static String platform(String s){
+        switch(s.toLowerCase(Locale.ROOT).replaceAll("[^a-z]","")){
+            case "gba":case "gameboyadvance":case "nintendogameboyadvance":return "GBA";
+            case "gbc":case "gameboycolor":case "nintendogameboycolor":return "GBC";
+            case "gb":case "gameboy":case "nintendogameboy":return "GB";default:return null;
+        }
+    }
+    static String low(String s){return s.toLowerCase(Locale.ROOT);}
+    static String collectionCore(File folder, String fallback) {
+        File metadata = new File(folder, "metadata.pegasus.txt");
+        if (!metadata.isFile()) return fallback;
+        try (BufferedReader reader = Files.newBufferedReader(metadata.toPath(), StandardCharsets.UTF_8)) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                line = low(line.trim());
+                if (line.startsWith("game:")) break;
+                for (String core : new String[]{"mGBA","Gambatte","SameBoy","gpSP","VBA-M","VBA Next"}) {
+                    String id = core.equals("VBA-M") ? "vbam" : core.replace(" ", "_").toLowerCase(Locale.ROOT);
+                    if (line.contains(id + "_libretro")) return core;
+                }
+            }
+        } catch (IOException ignored) {}
+        return fallback;
+    }
+    void scanRoms(File folder,String inherited,int depth)throws IOException{
+        scanRoms(folder,inherited,depth,"mGBA");
+    }
+    void scanRoms(File folder,String inherited,int depth,String parentCore)throws IOException{
+        if(depth>6||!folder.isDirectory()||!visited.add(folder.getCanonicalFile()))return;
+        String p=platform(folder.getName());if(p==null)p=inherited;
+        File[] fs=folder.listFiles();if(fs==null)return;
+        String core=collectionCore(folder,parentCore);
+        for(File f:fs){
+            String n=f.getName();
+            if(n.startsWith(".")||Files.isSymbolicLink(f.toPath()))continue;
+            if(f.isDirectory()){if(!Arrays.asList("media","android","retroarch","bios","saves","states","labels").contains(low(n)))scanRoms(f,p,depth+1,core);continue;}
+            int dot=n.lastIndexOf('.');if(dot<1)continue;
+            String ext=low(n.substring(dot+1));
+            String sys=platform(ext);
+            if(sys==null && ext.equals("zip")){
+                sys=p;
+                if(sys==null)continue;
+            }
+            if(sys==null)continue;
+            String title=n.substring(0,dot);
+            // Resolve core, content-directory and per-game overrides when exported by RetroArch.
+            File coreDir=new File(directory(config.getProperty("rgui_config_directory"),new File(primary,"RetroArch/config")),core);
+            Properties opts=new Properties();opts.putAll(config);
+            for(String base:new String[]{core,folder.getName(),title})opts.putAll(overrides.computeIfAbsent(new File(coreDir,base+".cfg"), Library::cfg));
+            File store=directory(opts.getProperty("savefile_directory"),active);
+            if(Boolean.parseBoolean(opts.getProperty("savefiles_in_content_dir")))store=folder;
+            else {if(Boolean.parseBoolean(opts.getProperty("sort_savefiles_enable")))store=new File(store,core);
+                  if(Boolean.parseBoolean(opts.getProperty("sort_savefiles_by_content_enable")))store=new File(store,folder.getName());}
+            Game g=new Game(sys,title,f,new File(store,title+".srm"));
+            games.computeIfAbsent(g.key,k->new ArrayList<>()).add(g);
+            owners.computeIfAbsent(low(title),k->new HashSet<>()).add(sys);
+        }
+    }
+    void scanSaves(File dir,int depth,Set<String> seen){
+        if(depth>3)return; File[] fs=dir.listFiles();if(fs==null)return;
+        for(File f:fs){
+            if(Files.isSymbolicLink(f.toPath()))continue;
+            if(f.isDirectory()){if(!f.getName().startsWith("."))scanSaves(f,depth+1,seen);continue;}
+            String n=f.getName();int i=n.lastIndexOf('.');if(i<1||!Arrays.asList("srm","sav").contains(low(n.substring(i+1))))continue;
+            String title=n.substring(0,i);
+            String sys=platform(dir.getName());
+            Set<String> systems=owners.get(low(title));if(sys==null && systems!=null && systems.size()==1)sys=systems.iterator().next();
+            if(sys==null)continue;
+            List<Game> group=games.get(sys+"/"+title); if(group==null || group.isEmpty())continue;
+            if(f.length()>0 && f.length()<=LIMIT && seen.add(f.getAbsolutePath()))saves.add(new Entry(group.get(0),f));
+        }
+    }
+    File destination(String key)throws IOException{
+        List<Game> group=games.get(key);
+        if(group==null||group.size()!=1)throw new IOException("天马 G 未找到唯一的同平台同名 ROM："+key);
+        Game g=group.get(0);
+        if(games.values().stream().flatMap(List::stream).anyMatch(other -> !other.key.equals(key) && other.target.equals(g.target)))
+            throw new IOException("多个平台共用存档名，已保留原进度");
+        return g.target;
+    }
+    static void install(File dst,byte[] bytes)throws Exception{
+        if(bytes.length==0||bytes.length>LIMIT)throw new IOException("无效存档");
+        Files.createDirectories(dst.getParentFile().toPath());
+        if(dst.exists()){
+            if(dst.length()!=bytes.length)throw new IOException("存档容量不同，已保留原文件");
+            File dir=new File(dst.getParentFile(),".SlotBackups");Files.createDirectories(dir.toPath());
+            File backup=File.createTempFile("previous-","-"+dst.getName(),dir);
+            Files.copy(dst.toPath(),backup.toPath(),StandardCopyOption.REPLACE_EXISTING);
+            if(!Arrays.equals(Files.readAllBytes(dst.toPath()),Files.readAllBytes(backup.toPath())))throw new IOException("备份校验失败");
+        }
+        File temp=File.createTempFile(".slot-",".tmp",dst.getParentFile());
+        try{
+            try(FileOutputStream out=new FileOutputStream(temp)){out.write(bytes);out.getFD().sync();}
+            if(!Arrays.equals(bytes,Files.readAllBytes(temp.toPath())))throw new IOException("写入校验失败");
+            Files.move(temp.toPath(),dst.toPath(),StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);
+        }finally{temp.delete();}
+    }
+}
+
+

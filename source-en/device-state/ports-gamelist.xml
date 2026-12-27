@@ -1,0 +1,18 @@
+<?xml version="1.0"?>
+<gameList>
+  <game>
+    <path>./slot-manual.sh</path>
+    <name>进入 slot Lite 中文</name>
+    <desc>启动 GBA / GBC / GB 专用前端（菜单内「退出到萤火虫 ES」可返回）</desc>
+  </game>
+  <game>
+    <path>./boot-to-slot.sh</path>
+    <name>开机默认进 slot</name>
+    <desc>设置下次开机自动进入 slot Lite</desc>
+  </game>
+  <game>
+    <path>./boot-to-knulli.sh</path>
+    <name>开机默认进萤火虫 ES</name>
+    <desc>设置下次开机进入 EmulationStation</desc>
+  </game>
+</gameList>

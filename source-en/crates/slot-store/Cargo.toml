@@ -1,0 +1,17 @@
+[package]
+name = "slot-store"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+zip = { version = "0.6.6", default-features = false, features = ["deflate"] }
+unicode-normalization.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
