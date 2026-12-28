@@ -1,0 +1,42 @@
+[
+  {
+    "url": "https://raw.githubusercontent.com/libretro/slang-shaders/master/handheld/console-border/shader-files/gb-pass0.slang",
+    "sha256": "2f4759000c9800e933aa8beafb28854b148b6a2da854deacd9099c6bd5b3bec1"
+  },
+  {
+    "url": "https://raw.githubusercontent.com/libretro/slang-shaders/master/handheld/console-border/shader-files/gb-pass1.slang",
+    "sha256": "b7374d7949f7d63388fa0b03197ee800b52c5db450307879c2ac7184f3d478e6"
+  },
+  {
+    "url": "https://raw.githubusercontent.com/libretro/slang-shaders/master/handheld/console-border/shader-files/gb-pass2.slang",
+    "sha256": "aaccfdd7f512905d794b861828afdab42b30c32eba8c8a17d9deeff619b5a2b8"
+  },
+  {
+    "url": "https://raw.githubusercontent.com/libretro/slang-shaders/master/handheld/console-border/shader-files/gb-pass3.slang",
+    "sha256": "0bb5a2ab77e26e35e9be3b028a8ee5aa1d5d5b04dcb7b0910c4c23ee7dbb5c9b"
+  },
+  {
+    "url": "https://raw.githubusercontent.com/libretro/slang-shaders/master/handheld/console-border/shader-files/gb-pass4.slang",
+    "sha256": "a1eaf4be563f709de401e669eec25c22d3b1ba19898b65122769e87951748266"
+  },
+  {
+    "url": "https://raw.githubusercontent.com/libretro/slang-shaders/master/handheld/console-border/shader-files/gb-pass-5.slang",
+    "sha256": "c2e673d9d617301371416babcb28fad45f5cbef1a7c7ccdc0217ee9a111e972d"
+  },
+  {
+    "url": "https://raw.githubusercontent.com/libretro/slang-shaders/master/handheld/console-border/resources/dmg-palette.png",
+    "sha256": "3f46c42655bc54d9248f39298eb10d91a284c0577d043c392c7bff6d9b818766"
+  },
+  {
+    "url": "https://raw.githubusercontent.com/libretro/slang-shaders/master/handheld/console-border/resources/dmg-background.png",
+    "sha256": "7aacf3e4589590a4f77cd25169c40ec5fe245ed7b008d079c98454dd3ae15b3b"
+  },
+  {
+    "url": "https://raw.githubusercontent.com/libretro/slang-shaders/master/handheld/console-border/resources/pocket-palette.png",
+    "sha256": "ce6fdf7084ee086863ba55866d52d93c4bd1e222c6af9e0f0f10dd5beca551e7"
+  },
+  {
+    "url": "https://raw.githubusercontent.com/libretro/slang-shaders/master/handheld/console-border/resources/pocket-background.png",
+    "sha256": "7aacf3e4589590a4f77cd25169c40ec5fe245ed7b008d079c98454dd3ae15b3b"
+  }
+]

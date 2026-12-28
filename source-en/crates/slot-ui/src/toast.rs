@@ -1,0 +1,410 @@
+use slot_gfx::{Canvas, OUT_H};
+use slot_store::GbColors;
+
+use crate::hud::{HUD_INK, PLATE_H};
+use crate::icon::{haloed, haloed_with, icon_coverage, Icon, HALO_PX, WARNING_INK};
+use crate::text;
+use crate::{CartFace, QuickRow};
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum Toast {
+    StateSaved,
+    StateLoaded,
+    ShotCaptured,
+    ShotFailed,
+    NeedsGpsp,
+    NoLink,
+    LinkEnded,
+    PeerEnded,
+    BiosMismatch,
+    ColourOn,
+    ColourOff,
+    ShaderOff,
+    ShaderLcd3x,
+    ShaderGrid,
+    ShaderDot,
+    ShaderRetroDot,
+    ShaderCrtZfast,
+    ShaderCrtOneTap,
+    ShaderCrtSoft,
+    ShaderSimpletex,
+    ShaderFourPass,
+    ShaderReflective,
+    ShaderUnavailable,
+    ShaderPgMono,
+    ShaderPgGreen,
+    CardUnwritable,
+    CardRepair,
+    CardRepairCharge,
+    CardRepaired,
+    CardRepairFailed,
+    NoFavorites,
+    NoRecents,
+    ControlsConflict,
+    Palette(GbColors),
+    Duplicate(QuickRow),
+}
+
+impl Toast {
+    const FIXED: [Toast; 33] = [
+        Toast::StateSaved,
+        Toast::StateLoaded,
+        Toast::ShotCaptured,
+        Toast::ShotFailed,
+        Toast::NeedsGpsp,
+        Toast::NoLink,
+        Toast::LinkEnded,
+        Toast::PeerEnded,
+        Toast::BiosMismatch,
+        Toast::ColourOn,
+        Toast::ColourOff,
+        Toast::ShaderOff,
+        Toast::ShaderLcd3x,
+        Toast::ShaderGrid,
+        Toast::ShaderDot,
+        Toast::ShaderRetroDot,
+        Toast::ShaderCrtZfast,
+        Toast::ShaderCrtOneTap,
+        Toast::ShaderCrtSoft,
+        Toast::ShaderSimpletex,
+        Toast::ShaderFourPass,
+        Toast::ShaderReflective,
+        Toast::ShaderUnavailable,
+        Toast::ShaderPgMono,
+        Toast::ShaderPgGreen,
+        Toast::CardUnwritable,
+        Toast::CardRepair,
+        Toast::CardRepairCharge,
+        Toast::CardRepaired,
+        Toast::CardRepairFailed,
+        Toast::NoFavorites,
+        Toast::NoRecents,
+        Toast::ControlsConflict,
+    ];
+
+    pub fn all() -> Vec<Toast> {
+        Self::FIXED
+            .into_iter()
+            .chain(GbColors::all().map(Toast::Palette))
+            .chain(bound_rows().map(Toast::Duplicate))
+            .collect()
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            Toast::Palette(p) => Self::FIXED.len() + p.index(),
+            Toast::Duplicate(row) => {
+                Self::FIXED.len()
+                    + GbColors::all().count()
+                    + bound_rows().position(|r| r == row).unwrap_or(0)
+            }
+            fixed => Self::FIXED.iter().position(|t| *t == fixed).unwrap_or(0),
+        }
+    }
+
+    pub fn icon(self) -> Option<Icon> {
+        match self {
+            Toast::Duplicate(_) | Toast::ShotFailed => Some(Icon::Alert),
+            Toast::ShotCaptured => Some(Icon::Camera),
+            _ => None,
+        }
+    }
+
+    pub fn alarm(self) -> bool {
+        matches!(
+            self,
+            Toast::CardUnwritable | Toast::CardRepair | Toast::CardRepairCharge
+        )
+    }
+
+    pub fn hold_ms(self) -> crate::hud::Millis {
+        match self {
+            Toast::CardRepaired | Toast::CardRepairFailed => REPAIR_HOLD_MS,
+            Toast::Duplicate(_) => WARNING_HOLD_MS,
+            _ => crate::hud::HUD_MS,
+        }
+    }
+
+    pub fn detail(self) -> Option<&'static str> {
+        match self {
+            Toast::CardUnwritable => Some("Current progress could not be saved"),
+            Toast::CardRepair => Some("Press SELECT + START for repair confirmation"),
+            Toast::CardRepairCharge => Some("Charge before repairing"),
+            _ => None,
+        }
+    }
+
+    pub fn text(self) -> String {
+        match self {
+            Toast::Duplicate(row) if row.game_button().is_some() => {
+                format!("Same as game {}", row.label())
+            }
+            Toast::Duplicate(row) => format!("Same as {}", row.label()),
+            other => other.fixed_text().to_string(),
+        }
+    }
+
+    fn fixed_text(self) -> &'static str {
+        match self {
+            Toast::ShaderFourPass=>"Shader: 4-Level LCD",
+            Toast::ShaderReflective=>"Shader: Reflective",
+            Toast::ShaderUnavailable=>"Shader load failed; see log",
+            Toast::ShaderPgMono=>"Shader: PG Monochrome",
+            Toast::ShaderPgGreen=>"Shader: PG Green",
+            Toast::NoFavorites=>"No favorites; press Y to favorite a game",
+            Toast::NoRecents=>"No recently played games",
+            Toast::ControlsConflict=>"Button configuration conflict",
+            Toast::StateSaved => "Save state saved",
+            Toast::StateLoaded => "Save state loaded",
+            Toast::ShotCaptured => "Screenshot saved",
+            Toast::ShotFailed => "Failed to save screenshot",
+            Toast::NeedsGpsp => "Switch to the gpSP core",
+            Toast::NoLink => "This game does not support Link Play",
+            Toast::LinkEnded => "Link ended",
+            Toast::PeerEnded => "Peer ended the link",
+            Toast::BiosMismatch => "BIOS mismatch",
+            Toast::ColourOn => "Color Correction On",
+            Toast::ColourOff => "Color Correction Off",
+            Toast::ShaderOff => "Shader: Off",
+            Toast::ShaderLcd3x => "Shader: LCD3x",
+            Toast::ShaderGrid => "Shader: Grid",
+            Toast::ShaderDot => "Shader: Dot Matrix",
+            Toast::ShaderRetroDot => "Shader: Dot",
+            Toast::ShaderCrtZfast => "Shader: LCD",
+            Toast::ShaderCrtOneTap => "Shader: CRT",
+            Toast::ShaderCrtSoft => "Shader: Soft CRT",
+            Toast::ShaderSimpletex => "Shader: Soft Texture",
+            Toast::CardUnwritable => "Cannot write to memory card",
+            Toast::CardRepair | Toast::CardRepairCharge => "Cannot write to memory card",
+            Toast::CardRepaired => "Memory card repair complete",
+            Toast::CardRepairFailed => "Memory card repair failed",
+            Toast::Palette(p) => p.label(),
+            Toast::Duplicate(_) => "",
+        }
+    }
+}
+
+fn bound_rows() -> impl Iterator<Item = QuickRow> {
+    QuickRow::ALL.into_iter().filter(|r| r.binds())
+}
+
+const REPAIR_HOLD_MS: crate::hud::Millis = 6_000;
+const WARNING_HOLD_MS: crate::hud::Millis = 4_000;
+
+const TOAST_W: u32 = 240;
+const TOAST_H: u32 = 22;
+const TOAST_PX: f32 = 16.0;
+const TOAST_MIN_PX: f32 = 12.0;
+const WARNING_W: u32 = 400;
+const ICON_GAP: u32 = 8;
+const TOAST_ICON_PX: f32 = 22.0;
+
+const ALARM_W: u32 = 560;
+const ALARM_H: u32 = 44;
+const ALARM_PX: f32 = 32.0;
+const DETAIL_H: u32 = 30;
+const DETAIL_PX: f32 = 20.0;
+
+struct Setting {
+    w: u32,
+    h: u32,
+    px: f32,
+    min_px: f32,
+    middle: f32,
+}
+
+fn setting(toast: Toast) -> Setting {
+    match toast.alarm() {
+        true => Setting {
+            w: ALARM_W,
+            h: ALARM_H,
+            px: ALARM_PX,
+            min_px: ALARM_PX,
+            middle: OUT_H as f32 / 2.0,
+        },
+        false => Setting {
+            w: match toast.icon() {
+                Some(_) => WARNING_W,
+                None => TOAST_W,
+            },
+            h: TOAST_H,
+            px: TOAST_PX,
+            min_px: TOAST_MIN_PX,
+            middle: PLATE_H / 2.0,
+        },
+    }
+}
+
+pub fn toast_rect(canvas: Canvas, toast: Toast) -> (f32, f32, f32, f32) {
+    let (w, h) = toast_box(toast);
+    let (w, h) = (w as f32, h as f32);
+    let middle = setting(toast).middle;
+    (canvas.centred(w), middle - h / 2.0, w, h)
+}
+
+pub fn toast_box(toast: Toast) -> (u32, u32) {
+    let s = setting(toast);
+    (s.w + 2 * HALO_PX, s.h + detail_h(toast) + 2 * HALO_PX)
+}
+
+fn detail_h(toast: Toast) -> u32 {
+    match toast.detail() {
+        Some(_) => DETAIL_H,
+        None => 0,
+    }
+}
+
+pub fn toast_face(toast: Toast) -> CartFace {
+    let Some(font) = text::label_font() else {
+        return CartFace {
+            rgba: Vec::new(),
+            w: 0,
+            h: 0,
+        };
+    };
+    let s = setting(toast);
+    let icon = toast.icon().and_then(|i| icon_coverage(i, TOAST_ICON_PX));
+    let room = icon
+        .as_ref()
+        .map_or(s.w, |(_, iw, _)| s.w.saturating_sub(iw + ICON_GAP));
+    let layout = text::fit(font, &toast.text(), room as f32, 1, s.px, s.min_px);
+    let (mut cov, tinted) = match icon {
+        Some(icon) => beside(icon, font, &layout, &s),
+        None => (text::coverage(s.w, s.h, &layout), 0..0),
+    };
+    if let Some(detail) = toast.detail() {
+        let layout = text::fit(font, detail, s.w as f32, 1, DETAIL_PX, DETAIL_PX);
+        cov.extend(text::coverage(s.w, DETAIL_H, &layout));
+    }
+    if tinted.is_empty() || toast.icon() != Some(Icon::Alert) {
+        return haloed(&cov, s.w, s.h + detail_h(toast), HUD_INK);
+    }
+    haloed_with(&cov, s.w, s.h + detail_h(toast), |x, _| {
+        match tinted.contains(&(x as u32)) {
+            true => WARNING_INK,
+            false => HUD_INK,
+        }
+    })
+}
+
+fn beside(
+    (icon, iw, ih): (Vec<u8>, u32, u32),
+    font: &fontdue::Font,
+    layout: &text::Layout,
+    s: &Setting,
+) -> (Vec<u8>, std::ops::Range<u32>) {
+    let line = layout.lines.first().map_or("", String::as_str);
+    let tw = (text::line_width(font, line, layout.px, layout.tracking).ceil() as u32 + 2)
+        .min(s.w.saturating_sub(iw + ICON_GAP));
+    let words = text::coverage(tw, s.h, layout);
+    let left = s.w.saturating_sub(iw + ICON_GAP + tw) / 2;
+    let mut cov = vec![0u8; (s.w * s.h) as usize];
+    let top = s.h.saturating_sub(ih) / 2;
+    for y in 0..ih.min(s.h) {
+        for x in 0..iw {
+            cov[((top + y) * s.w + left + x) as usize] = icon[(y * iw + x) as usize];
+        }
+    }
+    let at = left + iw + ICON_GAP;
+    for y in 0..s.h {
+        for x in 0..tw {
+            cov[(y * s.w + at + x) as usize] = words[(y * tw + x) as usize];
+        }
+    }
+    (cov, left..left + iw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ink_width(toast: Toast) -> u32 {
+        let font = text::label_font().expect("label font");
+        let s = setting(toast);
+        let layout = text::fit(font, &toast.text(), s.w as f32, 1, s.px, s.min_px);
+        let cov = text::coverage(s.w, s.h, &layout);
+        let cols: Vec<u32> = (0..s.w)
+            .filter(|x| (0..s.h).any(|y| cov[(y * s.w + x) as usize] > 0))
+            .collect();
+        match (cols.first(), cols.last()) {
+            (Some(a), Some(b)) => b - a + 1,
+            _ => 0,
+        }
+    }
+
+    fn ink_rows(face: &CartFace) -> (u32, u32) {
+        let mut first = None;
+        let mut last = 0;
+        for y in 0..face.h {
+            let inked = (0..face.w).any(|x| face.rgba[((y * face.w + x) * 4 + 3) as usize] > 0);
+            if inked {
+                first.get_or_insert(y);
+                last = y;
+            }
+        }
+        (first.unwrap_or(0), last)
+    }
+
+    fn ink_height_at(toast: Toast, px: f32) -> u32 {
+        let font = text::label_font().expect("label font");
+        let layout = text::fit(font, &toast.text(), TOAST_W as f32, 1, px, px);
+        let cov = text::coverage(TOAST_W, TOAST_H, &layout);
+        let rows: Vec<u32> = (0..TOAST_H)
+            .filter(|y| (0..TOAST_W).any(|x| cov[(y * TOAST_W + x) as usize] > 0))
+            .collect();
+        match (rows.first(), rows.last()) {
+            (Some(a), Some(b)) => b - a + 1,
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn the_ended_line_is_rastered_the_size_the_others_are() {
+        let ended = toast_face(Toast::LinkEnded);
+        let saved = toast_face(Toast::StateSaved);
+        assert_eq!(
+            (ended.w, ended.h),
+            (saved.w, saved.h),
+            "one box holds every banner"
+        );
+        let (top, bottom) = ink_rows(&ended);
+        assert!(bottom > top, "the line rastered to nothing at all");
+
+        let shipped = ink_height_at(Toast::LinkEnded, TOAST_PX);
+        let shrunk = ink_height_at(Toast::LinkEnded, TOAST_MIN_PX);
+        assert!(
+            shipped > shrunk,
+            "the shipped line is no taller than the {TOAST_MIN_PX} px fallback: {shipped} against {shrunk}"
+        );
+        let reference = ink_height_at(Toast::StateSaved, TOAST_PX);
+        assert!(
+            shipped.abs_diff(reference) <= 1,
+            "LINK ENDED is {shipped} px of ink where STATE SAVED is {reference}"
+        );
+    }
+
+    #[test]
+    fn every_toast_is_set_at_full_size() {
+        let font = text::label_font().expect("label font");
+        for t in Toast::all() {
+            let s = setting(t);
+            let room = t
+                .icon()
+                .and_then(|i| icon_coverage(i, TOAST_ICON_PX))
+                .map_or(s.w, |(_, iw, _)| s.w - iw - ICON_GAP);
+            let layout = text::fit(font, &t.text(), room as f32, 1, s.px, s.min_px);
+            assert_eq!(
+                layout.px,
+                s.px,
+                "{:?} ({:?}) was shrunk to {} px to fit {}",
+                t,
+                t.text(),
+                layout.px,
+                s.w
+            );
+            assert_eq!(layout.lines.len(), 1, "{t:?} wrapped onto a second line");
+            let w = ink_width(t);
+            assert!(w <= s.w, "{:?} is {w} px wide in a {} px box", t, s.w);
+        }
+    }
+}
