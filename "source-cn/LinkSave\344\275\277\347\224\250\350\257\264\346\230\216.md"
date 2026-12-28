@@ -1,0 +1,18 @@
+# Slot Lite LinkSave 存档同步
+
+## 首次配置
+
+在电脑上打开存储卡里的 `linksave/Config/config.example.toml`，填写云端地址和账号，另存为同一目录下的 `config.toml`。已有 linkSlot 的配置时，可以把其中的云端配置复制过来，也可以沿用卡上的 `linkSlot/Config/config.toml`。两个前端应选同一个云端、同一个远端目录和同一个 app。linkSlot 通常用 `app = "linkSlot"` 和 `remote_root = "/linkSlot"`。新掌机的 `[device].id` 可以留空，或填单独的名字。设置好后请将这个配置文件留在自己的卡上。
+
+WebDAV 用 WebDAV 地址。例如 `https://nas.example.com/dav`。自建 LinkSave Server 时把 `kind` 改为 `"http"`，并把 URL 填到 `/v1`。客户端依赖两端都能访问该云端。
+
+## 在掌机上同步
+
+1. 先退出游戏并回到主页。
+2. 按 M，进入 **存档同步 → 与各类Slot前端同步 → 云端同步**，选中一个游戏。
+3. 连接 Wi-Fi。已记住的网络可自动连接。
+4. 两端都改过时，选择保留本机、保留云端或取消。下载后从游戏自己的读档画面继续。
+
+目前同步 GBA、GB、GBC、FC、SFC 的游戏内存档 `.sav`。匹配使用 ROM 的 SHA-256，ZIP 按其中的 ROM 内容计算，双方须使用同一份 ROM。导入后 Slot Lite 会归档旧的自动续玩状态。
+
+掌机安装包使用 LinkSave 0.0.7 官方 ARM64 客户端，许可证为 GPL-3.0-or-later。[LinkSave 源码](https://github.com/luguiyi/LinkSave/tree/v0.0.7)

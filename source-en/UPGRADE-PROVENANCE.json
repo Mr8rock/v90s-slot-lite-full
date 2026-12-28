@@ -1,0 +1,7 @@
+{
+  "version": "1.9.0-zh-CN-r3",
+  "base": "1.9.0-zh-CN-r2",
+  "base_package_sha256": "6232bcc58082534a3d7b024776978920634aed650faba444b6c3dde8abbeee25",
+  "slot_sha256": "9f3a72df83baec6b432a37525c5be7086618f4164df3d1467775b53330c2a6fc",
+  "rgsp_hardware_tested": false
+}

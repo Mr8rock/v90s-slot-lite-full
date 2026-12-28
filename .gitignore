@@ -1,0 +1,19 @@
+# Never commit ROMs, BIOSes, personal saves or firmware images.
+# NOTE: source-cn/ and source-en/ assets (PNG/BMP/TTF required to build) are intentionally kept.
+*.img
+*.img.gz
+*.gba
+*.gbc
+*.gb
+*.nes
+*.sfc
+*.smc
+*.sav
+*.srm
+*.state
+target/
+.workbuddy/
+__pycache__/
+*.pyc
+*.log
+.DS_Store

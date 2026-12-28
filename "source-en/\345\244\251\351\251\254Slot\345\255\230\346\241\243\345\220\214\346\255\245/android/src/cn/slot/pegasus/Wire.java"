@@ -1,0 +1,46 @@
+package cn.slot.pegasus;
+
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.security.MessageDigest;
+
+final class Wire {
+    static byte[] get(DataInputStream in, int limit) throws IOException {
+        int n=in.readInt();
+        if(n<0 || n>limit) throw new IOException("无效的数据长度");
+        byte[] b=new byte[n]; in.readFully(b); return b;
+    }
+    static String msg(DataInputStream in) throws IOException {
+        return new String(get(in,2048), StandardCharsets.UTF_8);
+    }
+    static void put(DataOutputStream out, byte[] bytes) throws IOException {
+        out.writeInt(bytes.length); out.write(bytes); out.flush();
+    }
+    static void say(DataOutputStream out,String s) throws IOException {
+        put(out,s.getBytes(StandardCharsets.UTF_8));
+    }
+    static void handshake(DataInputStream in,DataOutputStream out) throws IOException {
+        if(!"PEGASUS-SLOT-1".equals(msg(in))) throw new IOException("未连接到天马 Slot 服务");
+        say(out,"PEGASUS-SLOT-1");
+    }
+    static File receive(DataInputStream in,DataOutputStream out,Library library) throws Exception {
+        String key=msg(in);
+        byte[] hash=get(in,32), data=get(in,Library.LIMIT);
+        if(!MessageDigest.isEqual(hash,MessageDigest.getInstance("SHA-256").digest(data)))
+            throw new IOException("存档校验失败");
+        File target=library.destination(key);
+        Library.install(target,data);
+        say(out,"OK");
+        return target;
+    }
+    static void send(DataInputStream in,DataOutputStream out,Library.Entry entry) throws Exception {
+        if(entry.file.length()<=0 || entry.file.length()>Library.LIMIT) throw new IOException("存档容量异常");
+        byte[] bytes=Files.readAllBytes(entry.file.toPath());
+        say(out,entry.game.key);
+        put(out,MessageDigest.getInstance("SHA-256").digest(bytes));
+        put(out,bytes);
+        String ack=msg(in);
+        if(!"OK".equals(ack)) throw new IOException(ack);
+    }
+}

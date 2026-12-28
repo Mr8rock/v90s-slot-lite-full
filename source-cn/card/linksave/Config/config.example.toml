@@ -1,0 +1,14 @@
+active = "default"
+
+[[storage]]
+id = "default"
+name = "我的云端"
+kind = "webdav"
+app = "linkSlot"
+url = "https://nas.example.com/dav"
+remote_root = "/linkSlot"
+username = ""
+password = ""
+
+[device]
+id = ""

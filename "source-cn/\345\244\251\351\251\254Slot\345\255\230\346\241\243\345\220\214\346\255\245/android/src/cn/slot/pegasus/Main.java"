@@ -1,0 +1,109 @@
+package cn.slot.pegasus;
+
+import android.app.*;
+import android.content.*;
+import android.net.*;
+import android.os.*;
+import android.provider.Settings;
+import android.graphics.Color;
+import android.view.*;
+import android.widget.*;
+import android.text.*;
+import java.io.*;
+import java.net.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.security.MessageDigest;
+import java.util.*;
+import java.util.concurrent.*;
+
+public final class Main extends Activity {
+    LinearLayout body; TextView status; EditText ip,query; GridView grid;
+    Button connect; Library library; volatile Socket socket;
+    final ExecutorService io=Executors.newSingleThreadExecutor();
+    final BlockingQueue<Library.Entry> choice=new ArrayBlockingQueue<>(1);
+    final ArrayList<Library.Entry> visible=new ArrayList<>();
+    boolean scanning,started,selecting; volatile boolean closed;
+    int dp(int n){return Math.round(getResources().getDisplayMetrics().density*n);}
+    TextView label(String s,int size){TextView t=new TextView(this);t.setText(s);t.setTextSize(size);t.setTextColor(Color.rgb(30,45,50));return t;}
+    Button button(String name,Runnable action){Button b=new Button(this);b.setText(name);b.setAllCaps(false);b.setOnClickListener(v->action.run());return b;}
+    public void onCreate(Bundle state){
+        super.onCreate(state);body=new LinearLayout(this);body.setOrientation(1);body.setPadding(dp(16),dp(10),dp(16),dp(8));body.setBackgroundColor(0xfff4f5ef);setContentView(body);
+        body.addView(label("天马Slot存档同步",23));
+        body.addView(label("两台设备连接同一 Wi-Fi，在 Slot 上打开「与安卓天马G传输存档」。",14));
+        LinearLayout row=new LinearLayout(this);body.addView(row);
+        ip=new EditText(this);ip.setSingleLine();ip.setHint("Slot 的 IPv4 地址");ip.setText(getPreferences(0).getString("ip",""));row.addView(ip,new LinearLayout.LayoutParams(0,-2,1));
+        connect=button("连接 Slot",()->connect());connect.setEnabled(false);row.addView(connect);
+        row.addView(button("重新扫描",()->{if(socket==null)scan();}));
+        status=label("",15);body.addView(status);
+        query=new EditText(this);query.setSingleLine();query.setHint("搜索游戏名、拼音或首字母");body.addView(query);query.addTextChangedListener(new TextWatcher(){
+          public void beforeTextChanged(CharSequence s,int st,int c,int a){}public void afterTextChanged(Editable e){}
+          public void onTextChanged(CharSequence s,int a,int b,int c){filter();}
+        });
+        grid=new GridView(this);grid.setNumColumns(GridView.AUTO_FIT);grid.setColumnWidth(dp(140));grid.setHorizontalSpacing(dp(6));grid.setVerticalSpacing(dp(6));body.addView(grid,new LinearLayout.LayoutParams(-1,0,1));
+        grid.setOnItemClickListener((p,v,pos,id)->{if(!selecting){status.setText("请先连接，并在 Slot 上选择「天马G → Slot」");return;}
+            Library.Entry e=visible.get(pos);new AlertDialog.Builder(this).setTitle("发送到 Slot？").setMessage(e.game.key+"\n"+e.file.getPath()).setPositiveButton("发送",(a,b)->{selecting=false;choice.offer(e);}).setNegativeButton("返回",null).show();});
+    }
+    public void onResume(){super.onResume();if(!started && !scanning)scan();}
+    void scan(){
+        if(scanning||socket!=null)return;
+        if(!Environment.isExternalStorageManager()){
+            status.setText("首次使用请允许访问共享存储，以自动寻找 ROM 和存档。");
+            connect.setEnabled(true);connect.setText("授权存储");return;
+        }
+        scanning=true;started=true;connect.setEnabled(false);status.setText("正在查找 GB、GBC、GBA 游戏和存档…");
+        io.execute(()->{try{Library found=new Library(this);indexSearch(found);runOnUiThread(()->{library=found;scanning=false;connect.setText("连接 Slot");connect.setEnabled(true);filter();status.setText("识别 "+found.games.size()+" 款游戏，找到 "+found.saves.size()+" 份存档 · "+found.active);});}
+            catch(Exception e){runOnUiThread(()->{scanning=false;status.setText("扫描失败："+e.getMessage());});}});
+    }
+    final Map<Library.Entry,String> tokens=new HashMap<>();
+    void indexSearch(Library l){
+        android.icu.text.Transliterator tr=android.icu.text.Transliterator.getInstance("Han-Latin; Latin-ASCII; Lower");
+        Map<Library.Entry,String> order=new HashMap<>(); Map<Library.Entry,String> keys=new HashMap<>();for(Library.Entry e:l.saves){
+          String py=tr.transliterate(e.game.title);order.put(e,py);StringBuilder initials=new StringBuilder();
+          for(String w:py.split("[^a-z0-9]+"))if(!w.isEmpty())initials.append(w.charAt(0));
+          keys.put(e,e.game.title.toLowerCase(Locale.ROOT)+" "+py.replace(" ","")+" "+initials+" "+e.game.platform.toLowerCase(Locale.ROOT));
+        }l.saves.sort(Comparator.comparing((Library.Entry e)->order.get(e)).thenComparing(e->e.game.key).thenComparing(e->e.file.getPath()));synchronized(tokens){tokens.clear();tokens.putAll(keys);}
+    }
+    void filter(){
+        if(grid==null || library==null)return;
+        String q=query.getText().toString().trim().toLowerCase(Locale.ROOT);visible.clear();
+        synchronized(tokens){for(Library.Entry e:library.saves)if(q.isEmpty()||tokens.getOrDefault(e,"").contains(q))visible.add(e);}
+        grid.setAdapter(new BaseAdapter(){public int getCount(){return visible.size();}public Object getItem(int p){return visible.get(p);}public long getItemId(int p){return p;}
+          public View getView(int p,View recycled,ViewGroup parent){Library.Entry e=visible.get(p);TextView tile=label(e.game.platform+"  ·  "+(e.file.getAbsolutePath().startsWith(library.primary.getAbsolutePath()+"/")?"内部存储":"存储卡")+"\n"+e.game.title,15);tile.setMinHeight(dp(72));tile.setGravity(Gravity.CENTER_VERTICAL);tile.setPadding(dp(9),dp(5),dp(9),dp(5));tile.setBackgroundColor(0xffe2eadd);return tile;}});
+    }
+    void connect(){
+        if(!Environment.isExternalStorageManager()){startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,Uri.parse("package:"+getPackageName())));return;}
+        if(socket!=null){disconnect();return;}
+        String addr=ip.getText().toString().trim();if(!android.util.Patterns.IP_ADDRESS.matcher(addr).matches()||addr.contains(":")){status.setText("请输入 Slot 屏幕上的 IPv4 地址");return;}
+        ConnectivityManager cm=getSystemService(ConnectivityManager.class);Network wifi=null;
+        for(Network n:cm.getAllNetworks()){NetworkCapabilities c=cm.getNetworkCapabilities(n);if(c!=null&&c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)){wifi=n;break;}}
+        if(wifi==null){status.setText("请先连接与 Slot 相同的 Wi-Fi");return;}
+        final Network net=wifi;getPreferences(0).edit().putString("ip",addr).apply();connect.setEnabled(false);status.setText("正在连接 "+addr);choice.clear();
+        io.execute(()->session(net,addr));
+    }
+    void session(Network wifi,String ip){
+        String result;try(Socket s=wifi.getSocketFactory().createSocket()){
+          socket=s;if(closed)throw new IOException("已退出");s.connect(new InetSocketAddress(ip,45178),5000);s.setSoTimeout(300000);
+          DataInputStream in=new DataInputStream(s.getInputStream());DataOutputStream out=new DataOutputStream(s.getOutputStream());
+          try{
+            Wire.handshake(in,out);runOnUiThread(()->{connect.setEnabled(true);connect.setText("断开");status.setText("已连接，请在 Slot 上选择传输方向");});
+            String direction=Wire.msg(in);
+            if(direction.equals("GET")){
+                result="已写入 "+Wire.receive(in,out,library);
+            }else if(direction.equals("PUT")){
+                runOnUiThread(()->{selecting=true;status.setText("请选择要发送的游戏存档");});
+                Library.Entry e=null;long until=System.currentTimeMillis()+290000;
+                while(e==null && !s.isClosed() && System.currentTimeMillis()<until){e=choice.poll(350,TimeUnit.MILLISECONDS);}
+                if(e==null)throw new IOException("选游已结束");
+                Wire.send(in,out,e);result="已发送 "+e.game.title;
+            }else throw new IOException(direction);
+          }catch(Exception e){try{Wire.say(out,"失败："+e.getMessage());}catch(Exception ignored){}throw e;}
+        }catch(Exception e){result="传输结束："+(e.getMessage()==null?"连接已断开":e.getMessage());}
+        socket=null;final String note=result;
+        if(!closed){try{Library fresh=new Library(this);indexSearch(fresh);runOnUiThread(()->{library=fresh;filter();});}catch(Exception ignored){}
+          runOnUiThread(()->{selecting=false;connect.setText("连接 Slot");connect.setEnabled(true);status.setText(note);});}
+    }
+    void disconnect(){Socket s=socket;if(s!=null)try{s.close();}catch(IOException ignored){}}
+    public void onDestroy(){closed=true;disconnect();io.shutdownNow();super.onDestroy();}
+}
+

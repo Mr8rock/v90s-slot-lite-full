@@ -1,0 +1,26 @@
+# Slot Lite R31 构建说明
+
+## 掌机前端
+
+在 ARM64 Linux 环境使用 `rust-toolchain.toml` 指定的工具链，从源码根目录按机型执行其中一条。
+
+```sh
+# 720×480  ·  RG SP、RG34XX、RG34XXSP
+cargo build --locked --profile device -p slot --no-default-features --features device
+# 640×480  ·  RG35XXSP、RG40XXV
+cargo build --locked --profile device -p slot --no-default-features --features device,panel-4x3
+# 720×720  ·  RG CubeXX
+cargo build --locked --profile device -p slot --no-default-features --features device,panel-square
+```
+
+把 `target/device/slot` 放入对应完整包中的 `System/slot`。运行包提供模拟核心、网络辅助程序及各比例的开机图、遮罩和壁纸。源码附各比例的壁纸及遮罩资源，三套开场动画直接编译入程序。测试动画可运行 `cargo test -p slot --lib intro::tests`。
+
+## Windows 前端
+
+使用 Windows x64 的 Rust 工具链运行 `cargo build --locked --release -p slot`。把 `target/release/slot.exe` 放到 Windows 测试包根目录。测试包提供 Windows 模拟核心、LinkSave、图库工具及 AYASpace 的 Java 运行环境。
+
+如需重编 AYASpace 辅助程序，使用 JDK 17，在支持 POSIX shell 的环境执行 `sh ayaspace/build.sh`。输出的 `ayaspace/build/museum.jar` 对应 Windows 包的 `vendor/ayaspace/museum.jar`。Java 运行环境包含 `java.base`、`jdk.crypto.ec`、`jdk.crypto.mscapi`，可用 JDK 17 的 `jlink` 生成。
+
+## 安卓助手
+
+「天马Slot存档同步」助手源码位于 `天马Slot存档同步`。使用 JDK 17、Android SDK 35 和 Build Tools 35，在 PowerShell 运行助手目录中的 `android-build/build.ps1`。
